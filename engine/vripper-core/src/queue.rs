@@ -392,7 +392,7 @@ async fn run_queue(
                                 id, host: job.host, status: entry.status, queue_rank: None,
                                 filename: entry.filename, destination_path: entry.destination_path,
                                 bytes_written: entry.bytes_written, expected_bytes: entry.expected_bytes,
-                                error: (entry.status == QueueStatus::Stopped).then(|| "Imported from Java; retry explicitly".to_owned()),
+                                error: (entry.status == QueueStatus::Stopped).then(|| "Imported from Java as incomplete or stopped; verify the destination file and retry explicitly".to_owned()),
                             });
                             jobs.insert(id, job);
                             inserted.push((id, entry.image_id));
