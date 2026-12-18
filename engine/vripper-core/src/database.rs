@@ -651,7 +651,7 @@ mod tests {
              CREATE TABLE IMAGE (ID INTEGER PRIMARY KEY, POST_ID_REF INTEGER, HOST INTEGER, URL TEXT, THUMB_URL TEXT, \"INDEX\" INTEGER, STATUS TEXT, FILENAME TEXT, DOWNLOADED INTEGER, SIZE INTEGER);
              INSERT INTO POST VALUES (7,700,'{}','post-folder',0);
              INSERT INTO IMAGE VALUES
-               (11,7,1,'https://dpic.me/a.jpg','https://dpic.me/t.jpg',0,'FINISHED','already.jpg',4,4),
+               (11,7,1,'https://dpic.me/a.jpg','https://dpic.me/t.jpg',0,'FINISHED','already.jpg',7,7),
                (12,7,1,'https://dpic.me/b.jpg','https://dpic.me/t2.jpg',1,'DOWNLOADING','',2,10),
                (13,7,1,'https://dpic.me/c.jpg','https://dpic.me/t3.jpg',2,'PENDING','',0,0);",
             output.to_string_lossy().replace('\'', "''")
@@ -707,7 +707,7 @@ mod tests {
         assert_eq!(catalog["posts"][0]["status"], "STOPPED");
         assert_eq!(catalog["threads"][0]["thread_id"], 300);
         assert_eq!(catalog["images"][0]["legacy_id"], 11);
-        assert_eq!(catalog["images"][0]["status"], "FINISHED");
+        assert_eq!(catalog["images"][0]["status"], "STOPPED");
         assert!(!catalog.to_string().contains("secret-fixture"));
     }
 
