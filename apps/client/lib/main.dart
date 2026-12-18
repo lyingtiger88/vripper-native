@@ -1,4 +1,5 @@
 // ignore_for_file: deprecated_member_use
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -223,6 +224,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _initializeCoordinator() async {
+    if (mounted) {
+      setState(() => _coordinatorError = 'Initializing native download engine…');
+    }
     try {
       NativeEngine.instance.load();
       if (!NativeEngine.instance.isLoaded) {
@@ -257,7 +261,16 @@ class _HomePageState extends State<HomePage> {
         'force_order': _downloadOptions['force_order'] == true,
         'fetch_original_imx_filename': _downloadOptions['fetch_original_imx_filename'] == true,
       };
-      final handle = await NativeEngine.instance.createCoordinatorInBackground(config);
+      // Coordinator creation may perform a remote login when Viper credentials
+      // are configured. Never leave the UI in an indefinite "initializing" state.
+      final handle = await NativeEngine.instance
+          .createCoordinatorInBackground(config)
+          .timeout(
+            const Duration(seconds: 45),
+            onTimeout: () => throw TimeoutException(
+              'Native engine initialization exceeded 45 seconds. Check Viper login credentials and network/proxy settings.',
+            ),
+          );
       if (!mounted) {
         NativeEngine.instance.destroyCoordinator(handle);
         return;
