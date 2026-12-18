@@ -349,9 +349,24 @@ class _HomePageState extends State<HomePage> {
           await _recordQueueChanges();
         }
       } catch (error) {
-        if (mounted && _coordinatorHandle == handle) {
-          setState(() => _coordinatorError = error.toString());
+        if (!mounted || _coordinatorHandle != handle) break;
+        if (error.toString().contains('event receiver lagged')) {
+          // A burst of progress events can overflow the bounded event channel.
+          // Recover once from the authoritative snapshot instead of stopping
+          // the polling loop permanently.
+          try {
+            final refreshed = NativeEngine.instance.queueSnapshot(handle);
+            if (mounted && _coordinatorHandle == handle) {
+              setState(() => _queueSnapshot = refreshed);
+              await _recordQueueChanges();
+            }
+            continue;
+          } catch (refreshError) {
+            if (mounted) setState(() => _coordinatorError = refreshError.toString());
+            break;
+          }
         }
+        setState(() => _coordinatorError = error.toString());
         break;
       }
     }
