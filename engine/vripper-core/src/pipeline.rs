@@ -219,7 +219,10 @@ impl HostPipeline {
                 .await;
         }
 
-        let head = self.transport.head(source_url, &default_context).await?;
+        // HEAD is frequently disabled by image hosts/CDNs. Probe with a
+        // ranged GET fallback so valid image links are not rejected before
+        // the actual download starts.
+        let head = self.transport.probe_image(source_url, &default_context).await?;
         if head
             .content_type
             .as_deref()
