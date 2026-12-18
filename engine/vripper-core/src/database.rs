@@ -487,6 +487,13 @@ pub struct LegacyQueueEntry {
     pub destination_path: Option<String>,
 }
 
+/// Legacy Java databases use negative byte counts (commonly -1) to mean
+/// "unknown". Native queue counters are unsigned, so normalize those sentinel
+/// values to zero instead of failing the entire engine startup.
+fn legacy_non_negative_bytes(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or_default()
+}
+
 /// Import only records from a verified backup; never execute a download on import.
 /// Do not guess a destination when Java has not assigned an output directory.
 pub fn read_legacy_queue(path: &Path) -> Result<Vec<LegacyQueueEntry>, DatabaseError> {
@@ -523,8 +530,10 @@ pub fn read_legacy_queue(path: &Path) -> Result<Vec<LegacyQueueEntry>, DatabaseE
             "STOPPED" | "PENDING" | "DOWNLOADING" => QueueStatus::Stopped,
             _ => continue,
         };
-        let bytes_written: u64 = row.get(8)?;
-        let size: u64 = row.get(9)?;
+        let bytes_written_raw: i64 = row.get(8)?;
+        let size_raw: i64 = row.get(9)?;
+        let bytes_written = legacy_non_negative_bytes(bytes_written_raw);
+        let size = legacy_non_negative_bytes(size_raw);
         let valid_filename = !filename.is_empty() && Path::new(&filename).components().count() == 1
             && matches!(Path::new(&filename).components().next(), Some(std::path::Component::Normal(_)));
         let force_order = valid_filename && filename.starts_with(&format!("{:03}_", index.saturating_add(1)));
@@ -605,6 +614,14 @@ mod tests {
             INSERT INTO IMAGE VALUES (1,1,1,'https://dpic.me/a.jpg','',0,'PENDING','',0,0);").unwrap();
         drop(db);
         assert!(read_legacy_queue(&path).is_err());
+    }
+
+    #[test]
+    fn negative_legacy_byte_counts_are_treated_as_unknown() {
+        assert_eq!(legacy_non_negative_bytes(-1), 0);
+        assert_eq!(legacy_non_negative_bytes(-42), 0);
+        assert_eq!(legacy_non_negative_bytes(0), 0);
+        assert_eq!(legacy_non_negative_bytes(123), 123);
     }
 
     #[test]

@@ -1575,6 +1575,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
   String? _legacyDatabasePath;
   String? _activeDatabasePath;
   Map<String, dynamic>? _legacyDatabaseReport;
+  List<String> _legacyOutputPaths = <String>[];
   bool _databaseBusy = false;
 
   @override
@@ -1955,10 +1956,23 @@ class _SettingsDialogState extends State<SettingsDialog> {
       final destination = '${directory.path}${Platform.pathSeparator}vripper-imported-${DateTime.now().millisecondsSinceEpoch}.db';
       final report = await NativeEngine.instance.importLegacyDatabaseInBackground(source, destination);
       if (!mounted) return;
-      setState(() => _activeDatabasePath = report['destination'] as String? ?? destination);
+      final importedPath = report['destination'] as String? ?? destination;
+      final catalog = await NativeEngine.instance.readLegacyCatalogInBackground(importedPath);
+      final outputPaths = (catalog['posts'] as List? ?? const [])
+          .whereType<Map>()
+          .map((post) => post['output_path']?.toString().trim() ?? '')
+          .where((path) => path.isNotEmpty && Directory(path).isAbsolute)
+          .toSet()
+          .toList()
+        ..sort();
+      setState(() {
+        _activeDatabasePath = importedPath;
+        _legacyOutputPaths = outputPaths;
+      });
       _showDatabaseMessage(
         'Import verified. ${report['imported']?['total_rows'] ?? 0} rows copied. '
-        'The Java source file was preserved. Save settings to retain this database path.',
+        '${outputPaths.length} distinct download path(s) found in POST.OUTPUT_PATH. '
+        'Choose one below to use it as the download folder.',
       );
     } catch (error) {
       _showDatabaseMessage('Database import failed: $error');
@@ -2030,6 +2044,33 @@ class _SettingsDialogState extends State<SettingsDialog> {
       const Text('Selected database copy', style: TextStyle(fontWeight: FontWeight.w600)),
       const SizedBox(height: 6),
       SelectableText(_activeDatabasePath ?? 'No legacy database imported', style: const TextStyle(fontSize: 11)),
+      if (_legacyOutputPaths.isNotEmpty) ...[
+        const SizedBox(height: 12),
+        const Text('Download locations found in imported database (POST.OUTPUT_PATH)',
+            style: TextStyle(fontWeight: FontWeight.w600)),
+        const SizedBox(height: 6),
+        ..._legacyOutputPaths.map((path) => Card(
+          child: ListTile(
+            dense: true,
+            leading: const Icon(Icons.folder_outlined),
+            title: SelectableText(path, style: const TextStyle(fontSize: 11)),
+            trailing: IconButton(
+              tooltip: 'Use as download folder',
+              icon: const Icon(Icons.drive_file_move_outline),
+              onPressed: () => setState(() {
+                _downloadDirectory.text = path;
+                _selected = 1;
+              }),
+            ),
+          ),
+        )),
+        const Text('Selecting a path only changes the download destination. Existing files are not moved or modified.',
+            style: TextStyle(fontSize: 11, color: _muted)),
+      ] else if (_activeDatabasePath != null) ...[
+        const SizedBox(height: 8),
+        const Text('No non-empty download paths were found in POST.OUTPUT_PATH for this database.',
+            style: TextStyle(fontSize: 11, color: _muted)),
+      ],
       if (_databaseBusy) ...[
         const SizedBox(height: 12),
         const LinearProgressIndicator(),
