@@ -8,7 +8,6 @@ use crate::queue::{QueueError, QueueJob, QueueManager, QueueMove, QueueSettings,
 use crate::scan_links;
 use crate::transport::{HttpTransport, TransportError};
 use crate::viper_api::{ViperApi, ViperApiError};
-use crate::viper_auth::{ViperAuthError, ViperAuthService, ViperCredentials};
 use crate::{post_folder_name, safe_calculate_download_directory, validate_download_component};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -85,8 +84,6 @@ pub enum CoordinatorError {
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error(transparent)]
-    Authentication(#[from] ViperAuthError),
-    #[error(transparent)]
     Lookup(#[from] ViperApiError),
     #[error(transparent)]
     Queue(#[from] QueueError),
@@ -128,15 +125,13 @@ impl DownloadCoordinator {
             std::time::Duration::from_secs(config.connection_timeout_secs.clamp(1, 300)),
         )?;
 
+        // Starting the local download engine must never require a ViperGirls
+        // account or network login. The legacy Java application allowed the
+        // engine and local database/queue to start without credentials.
+        // Host-specific authentication can be performed later, only when a
+        // resolver actually requires it.
         let (click_cookies, site_cookies): (Vec<CookieMutation>, Vec<CookieMutation>) =
-            if let Some(credentials) = &config.viper_credentials {
-                let session = ViperAuthService::new(transport.clone())
-                    .authenticate(&config.viper_host, credentials)
-                    .await?;
-                (session.click_cookies, session.site_cookies)
-            } else {
-                (Vec::new(), Vec::new())
-            };
+            (Vec::new(), Vec::new());
 
         let api = ViperApi::new(
             transport.clone(),
