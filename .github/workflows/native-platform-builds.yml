@@ -166,6 +166,11 @@ jobs:
         run: cargo build --release -p vripper-core --target x86_64-unknown-linux-gnu
       - name: Build desktop application
         working-directory: apps/client
+        env:
+          # flutter_secure_storage_linux vendors nlohmann/json headers that
+          # trigger a deprecated literal-operator warning under current Clang.
+          # Keep the warning visible but do not promote this third-party warning to an error.
+          CXXFLAGS: -Wno-error=deprecated-literal-operator
         run: flutter build linux --release
       - name: Bundle native engine
         run: cp target/x86_64-unknown-linux-gnu/release/libvripper_core.so apps/client/build/linux/x64/release/bundle/lib/
