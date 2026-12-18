@@ -573,7 +573,7 @@ pub fn read_legacy_queue(path: &Path) -> Result<Vec<LegacyQueueEntry>, DatabaseE
         let source_url: String = row.get(3)?;
         let thumbnail_url: String = row.get(4)?;
         if !source_url.starts_with("https://") && !source_url.starts_with("http://") { continue; }
-        let status = match original_status.as_str() {
+        let mut status = match original_status.as_str() {
             "FINISHED" => QueueStatus::Finished,
             "ERROR" => QueueStatus::Error,
             "STOPPED" | "PENDING" | "DOWNLOADING" => QueueStatus::Stopped,
@@ -587,6 +587,23 @@ pub fn read_legacy_queue(path: &Path) -> Result<Vec<LegacyQueueEntry>, DatabaseE
             && matches!(Path::new(&filename).components().next(), Some(std::path::Component::Normal(_)));
         let force_order = valid_filename && filename.starts_with(&format!("{:03}_", index.saturating_add(1)));
         let destination_path = valid_filename.then(|| directory.join(&filename).to_string_lossy().into_owned());
+
+        // Never import a stale Java FINISHED flag as complete unless the
+        // destination file exists and its actual size matches the recorded size.
+        if status == QueueStatus::Finished {
+            let valid_file = destination_path.as_deref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .is_some_and(|metadata| {
+                    let actual = metadata.len();
+                    actual > 0
+                        && if size > 0 { actual == size }
+                        else if bytes_written > 0 { actual == bytes_written }
+                        else { true }
+                });
+            if !valid_file {
+                status = QueueStatus::Stopped;
+            }
+        }
         entries.push(LegacyQueueEntry {
             image_id, post_id,
             job: QueueJob { id: 0, host, source_url, thumbnail_url, image_index_zero_based: index, force_order, destination_directory: directory },
