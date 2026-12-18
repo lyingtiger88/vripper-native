@@ -106,6 +106,37 @@ impl HttpTransport {
         })
     }
 
+    /// Probe an image URL without assuming servers implement HEAD correctly.
+    /// Many image hosts reject HEAD while serving the same resource through GET.
+    pub async fn probe_image(
+        &self,
+        url: &str,
+        context: &RequestContext,
+    ) -> Result<HeadMetadata, TransportError> {
+        match self.head(url, context).await {
+            Ok(metadata) if (200..400).contains(&metadata.status) && metadata.content_type.is_some() => Ok(metadata),
+            head_result => {
+                let response = self.apply_context(
+                    self.client.get(url).header(reqwest::header::RANGE, "bytes=0-0"),
+                    url,
+                    context,
+                ).send().await.map_err(|error| TransportError::Request(error.to_string()))?;
+                let metadata = HeadMetadata {
+                    status: response.status().as_u16(),
+                    content_type: header_string(&response, CONTENT_TYPE),
+                    content_length: response.content_length(),
+                };
+                if !response.status().is_success() {
+                    return match head_result {
+                        Err(error) => Err(error),
+                        Ok(_) => Err(TransportError::HttpStatus(metadata.status)),
+                    };
+                }
+                Ok(metadata)
+            }
+        }
+    }
+
     pub async fn get_text(
         &self,
         url: &str,
