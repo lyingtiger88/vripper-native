@@ -312,9 +312,40 @@ class _HomePageState extends State<HomePage> {
       try {
         final event = await NativeEngine.instance.pollEventInBackground(handle, 900);
         if (!mounted || _coordinatorHandle != handle) break;
-        final snapshot = event['snapshot'] ?? NativeEngine.instance.queueSnapshot(handle);
-        if (snapshot is Map && mounted && _coordinatorHandle == handle) {
-          setState(() => _queueSnapshot = Map<String, dynamic>.from(snapshot));
+        // A timeout means no queue state changed. Do not fetch and decode the
+        // entire (potentially thousands-item) queue on every idle poll.
+        if (event['timeout'] == true) continue;
+        final eventSnapshot = event['snapshot'];
+        if (eventSnapshot is Map && mounted && _coordinatorHandle == handle) {
+          // The event stream carries the latest changed item plus counters.
+          // Preserve the cached item list rather than rebuilding it from a
+          // complete snapshot on every progress notification.
+          final currentItems = (_queueSnapshot['items'] as List? ?? [])
+              .whereType<Map>()
+              .map((item) => Map<String, dynamic>.from(item))
+              .toList();
+          final changedItem = event['item'];
+          if (changedItem is Map && changedItem['id'] is int) {
+            final changed = Map<String, dynamic>.from(changedItem);
+            final index = currentItems.indexWhere((item) => item['id'] == changed['id']);
+            if (index >= 0) {
+              currentItems[index] = changed;
+            } else {
+              currentItems.add(changed);
+            }
+          } else {
+            // Bulk import/clear events do not identify one item; refresh once.
+            final refreshed = NativeEngine.instance.queueSnapshot(handle);
+            currentItems
+              ..clear()
+              ..addAll((refreshed['items'] as List? ?? [])
+                  .whereType<Map>()
+                  .map((item) => Map<String, dynamic>.from(item)));
+          }
+          setState(() => _queueSnapshot = {
+            ...Map<String, dynamic>.from(eventSnapshot),
+            'items': currentItems,
+          });
           await _recordQueueChanges();
         }
       } catch (error) {
@@ -1037,14 +1068,22 @@ class _PostsTabState extends State<PostsTab> with AutomaticKeepAliveClientMixin 
   int _total(Map post) {
     final declared = (post['image_count'] as num?)?.toInt() ?? 0;
     final jobs = _jobs(post).length;
-    return declared > jobs ? declared : jobs;
+    final images = _images(post).length;
+    return [declared, jobs, images].reduce((a, b) => a > b ? a : b);
   }
 
   int _done(Map post) {
+    // The Java POST.DONE counter can be stale or inconsistent with its IMAGE
+    // rows. Prefer per-image states (which are validated against disk on
+    // catalog load); never let a stale aggregate counter mark a post complete.
+    final images = _images(post);
+    if (images.isNotEmpty) {
+      return images.where((image) => image['status'] == 'FINISHED').length
+          .clamp(0, _total(post)).toInt();
+    }
     final jobs = _jobs(post);
-    final completed = jobs.where((j) => j['status'] == 'FINISHED').length;
-    final stored = (post['done'] as num?)?.toInt() ?? 0;
-    return (completed > stored ? completed : stored).clamp(0, _total(post)).toInt();
+    return jobs.where((job) => job['status'] == 'FINISHED').length
+        .clamp(0, _total(post)).toInt();
   }
 
   double _fraction(Map post) {
