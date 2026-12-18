@@ -346,7 +346,11 @@ class _HomePageState extends State<HomePage> {
             ...Map<String, dynamic>.from(eventSnapshot),
             'items': currentItems,
           });
-          await _recordQueueChanges();
+          // Byte-progress events do not change per-image completion state.
+          // Avoid scanning all imported posts (often several thousand) for them.
+          if (event['kind'] != 'PROGRESS') {
+            await _recordQueueChanges();
+          }
         }
       } catch (error) {
         if (!mounted || _coordinatorHandle != handle) break;
