@@ -759,6 +759,40 @@ mod tests {
     use crate::network::NetworkConfig;
 
     #[test]
+    fn recover_revalidates_finished_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let valid_path = temp.path().join("complete.jpg");
+        std::fs::write(&valid_path, b"1234").unwrap();
+        let mut journal = QueueJournal::default();
+        journal.items.insert(1, QueueItemSnapshot {
+            id: 1,
+            host: HostId::DPicMe,
+            status: QueueStatus::Finished,
+            queue_rank: None,
+            filename: Some("complete.jpg".into()),
+            destination_path: Some(valid_path.to_string_lossy().into_owned()),
+            bytes_written: 4,
+            expected_bytes: Some(4),
+            error: None,
+        });
+        journal.items.insert(2, QueueItemSnapshot {
+            id: 2,
+            host: HostId::DPicMe,
+            status: QueueStatus::Finished,
+            queue_rank: None,
+            filename: Some("missing.jpg".into()),
+            destination_path: Some(temp.path().join("missing.jpg").to_string_lossy().into_owned()),
+            bytes_written: 4,
+            expected_bytes: Some(4),
+            error: None,
+        });
+        journal.recover();
+        assert_eq!(journal.items[&1].status, QueueStatus::Finished);
+        assert_eq!(journal.items[&2].status, QueueStatus::Stopped);
+        assert!(journal.items[&2].error.as_deref().unwrap().contains("missing or incomplete"));
+    }
+
+    #[test]
     fn journal_restores_finished_and_interrupted_jobs() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("queue.db");
