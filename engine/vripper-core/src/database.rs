@@ -306,22 +306,71 @@ pub fn read_legacy_catalog(path: &Path) -> Result<serde_json::Value, DatabaseErr
             "legacy": true
         }))
     })?.collect::<Result<Vec<_>, _>>()?;
-    let mut statement = connection.prepare("SELECT ID, POST_ID_REF, HOST, \"INDEX\", URL, THUMB_URL, STATUS, SIZE, DOWNLOADED, FILENAME FROM IMAGE ORDER BY POST_ID_REF, \"INDEX\", ID")?;
-    let images = statement.query_map([], |row| {
-        Ok(serde_json::json!({
-            "legacy_id": row.get::<_, i64>(0)?,
-            "post_legacy_id": row.get::<_, i64>(1)?,
-            "host": row.get::<_, i64>(2)?,
-            "index": row.get::<_, i64>(3)?,
-            "url": row.get::<_, String>(4)?,
-            "thumbnail_url": row.get::<_, String>(5)?,
-            "status": row.get::<_, String>(6)?,
-            "size": row.get::<_, i64>(7)?,
-            "downloaded": row.get::<_, i64>(8)?,
-            "filename": row.get::<_, String>(9)?,
-            "legacy": true
-        }))
+    // A Java FINISHED flag is historical metadata, not proof that the file
+    // still exists or was fully written. Validate it against the real file.
+    let mut statement = connection.prepare(
+        r#"SELECT I.ID, I.POST_ID_REF, I.HOST, I."INDEX", I.URL, I.THUMB_URL,
+                  I.STATUS, I.SIZE, I.DOWNLOADED, I.FILENAME,
+                  P.OUTPUT_PATH, P.FOLDER_NAME
+           FROM IMAGE I JOIN POST P ON P.ID = I.POST_ID_REF
+           ORDER BY I.POST_ID_REF, I."INDEX", I.ID"#
+    )?;
+    let raw_images = statement.query_map([], |row| {
+        Ok((
+            serde_json::json!({
+                "legacy_id": row.get::<_, i64>(0)?,
+                "post_legacy_id": row.get::<_, i64>(1)?,
+                "host": row.get::<_, i64>(2)?,
+                "index": row.get::<_, i64>(3)?,
+                "url": row.get::<_, String>(4)?,
+                "thumbnail_url": row.get::<_, String>(5)?,
+                "status": row.get::<_, String>(6)?,
+                "size": row.get::<_, i64>(7)?,
+                "downloaded": row.get::<_, i64>(8)?,
+                "filename": row.get::<_, String>(9)?,
+                "legacy": true
+            }),
+            row.get::<_, Option<String>>(10)?,
+            row.get::<_, String>(11)?,
+        ))
     })?.collect::<Result<Vec<_>, _>>()?;
+    let images = raw_images.into_iter().map(|(mut image, output, folder)| {
+        if image["status"] == "FINISHED" {
+            let filename = image["filename"].as_str().unwrap_or_default();
+            let safe_filename = {
+                let path = Path::new(filename);
+                !filename.is_empty()
+                    && path.components().count() == 1
+                    && matches!(path.components().next(), Some(std::path::Component::Normal(_)))
+            };
+            let safe_folder = {
+                let path = Path::new(&folder);
+                path.components().count() == 1
+                    && matches!(path.components().next(), Some(std::path::Component::Normal(_)))
+            };
+            let expected = image["size"].as_i64().unwrap_or_default();
+            let downloaded = image["downloaded"].as_i64().unwrap_or_default();
+            let valid_file = output.as_deref().filter(|value| !value.trim().is_empty())
+                .map(Path::new).filter(|path| path.is_absolute())
+                .filter(|_| safe_folder && safe_filename)
+                .map(|base| base.join(&folder).join(filename))
+                .and_then(|path| std::fs::metadata(path).ok())
+                .is_some_and(|metadata| {
+                    let actual = metadata.len();
+                    actual > 0
+                        && if expected > 0 { actual == expected as u64 }
+                        else if downloaded > 0 { actual == downloaded as u64 }
+                        else { true }
+                });
+            if !valid_file {
+                image["status"] = serde_json::Value::String("STOPPED".into());
+                image["validation_error"] = serde_json::Value::String(
+                    "Legacy record said FINISHED, but the file is missing or its size does not match.".into()
+                );
+            }
+        }
+        image
+    }).collect::<Vec<_>>();
 
     Ok(serde_json::json!({"posts": posts, "threads": threads, "images": images}))
 }
