@@ -233,9 +233,22 @@ impl HttpTransport {
         let response = checked_response(response)?;
         let raw_mime = header_string(&response, CONTENT_TYPE).unwrap_or_default();
         let mime_name = raw_mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-        let mime = ImageMime::from_content_type(&mime_name)
-            .ok_or_else(|| TransportError::UnsupportedMime(raw_mime.clone()))?;
         let expected_bytes = response.content_length();
+        let mut stream = response.bytes_stream();
+
+        // Some image hosts use application/octet-stream or omit Content-Type.
+        // Buffer a small prefix and identify the actual image signature.
+        let mut prefix = Vec::with_capacity(512);
+        while prefix.len() < 512 {
+            match stream.next().await {
+                Some(Ok(chunk)) => prefix.extend_from_slice(&chunk),
+                Some(Err(error)) => return Err(TransportError::Request(error.to_string())),
+                None => break,
+            }
+        }
+        let mime = ImageMime::from_content_type(&mime_name)
+            .or_else(|| image_mime_from_bytes(&prefix))
+            .ok_or_else(|| TransportError::UnsupportedMime(raw_mime.clone()))?;
         on_progress(0, expected_bytes);
         let mut last_reported_bytes = 0_u64;
 
@@ -249,8 +262,13 @@ impl HttpTransport {
                 .reopen()
                 .map_err(|error| TransportError::File(error.to_string()))?,
         );
-        let mut stream = response.bytes_stream();
         let mut bytes_written = 0_u64;
+        if !prefix.is_empty() {
+            file.write_all(&prefix)
+                .await
+                .map_err(|error| TransportError::File(error.to_string()))?;
+            bytes_written = prefix.len() as u64;
+        }
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| TransportError::Request(error.to_string()))?;
@@ -297,6 +315,20 @@ impl HttpTransport {
         }
         builder
     }
+}
+
+fn image_mime_from_bytes(bytes: &[u8]) -> Option<ImageMime> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) { return Some(ImageMime::Jpeg); }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Some(ImageMime::Png); }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return Some(ImageMime::Gif); }
+    if bytes.starts_with(b"BM") { return Some(ImageMime::Bmp); }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" { return Some(ImageMime::Webp); }
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg")) {
+        return Some(ImageMime::Svg);
+    }
+    None
 }
 
 fn checked_response(response: Response) -> Result<Response, TransportError> {
@@ -384,6 +416,25 @@ impl ImageMime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn downloads_octet_stream_png_by_sniffing_file_signature() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0DIHDR";
+        Mock::given(method("GET")).and(path("/image"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("content-type", "application/octet-stream")
+                .set_body_bytes(png.to_vec()))
+            .mount(&server).await;
+        let temp = tempfile::tempdir().unwrap();
+        let transport = HttpTransport::from_client(Client::builder().no_proxy().build().unwrap());
+        let result = transport.download_to_temp(&format!("{}/image", server.uri()),
+            &RequestContext::default(), temp.path(), |_, _| {}).await.unwrap();
+        assert_eq!(result.mime, ImageMime::Png);
+        assert_eq!(std::fs::read(result.path).unwrap(), png);
+    }
 
     #[test]
     fn maps_only_reference_supported_image_mime_types() {
