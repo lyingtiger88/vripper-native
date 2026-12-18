@@ -495,6 +495,52 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Future<void> _postQueueAction(Map<String, dynamic> post, String action) async {
+    final handle = _coordinatorHandle;
+    if (handle == null) return;
+    final ids = (post['queue_job_ids'] as List? ?? []).whereType<num>().map((v) => v.toInt()).toSet();
+    final items = (NativeEngine.instance.queueSnapshot(handle)['items'] as List? ?? []).whereType<Map>().where((item) => ids.contains(item['id'])).toList();
+    try {
+      if (action == 'stop') {
+        for (final item in items.where((item) => item['status'] == 'RUNNING' || item['status'] == 'PENDING')) {
+          NativeEngine.instance.stopJob(handle, (item['id'] as num).toInt());
+        }
+      } else if (action == 'resume') {
+        // Resume/retry only unfinished jobs. The current native retry API
+        // restarts a stopped/error item from byte zero; true HTTP Range resume
+        // is not yet implemented and must not be misrepresented.
+        for (final item in items.where((item) => item['status'] == 'STOPPED' || item['status'] == 'ERROR')) {
+          NativeEngine.instance.retryJob(handle, (item['id'] as num).toInt());
+        }
+      } else if (action == 'start') {
+        for (final item in items.where((item) => item['status'] == 'STOPPED' || item['status'] == 'ERROR')) {
+          NativeEngine.instance.retryJob(handle, (item['id'] as num).toInt());
+        }
+      } else if (action == 'redownload') {
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Redownload post?'),
+            content: const Text('The post link will be scanned again. Existing queue entries may be recognized as duplicates; completed files are not forcibly overwritten by this action.'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+              FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Redownload')),
+            ],
+          ),
+        );
+        if (!mounted || confirmed != true || _coordinatorHandle != handle) return;
+        final url = (post['url'] ?? '').toString().trim();
+        if (url.isEmpty) throw StateError('Post URL is unavailable');
+        await NativeEngine.instance.scanAndQueueInBackground(handle, url, const ['https://vipergirls.to', 'https://www.vipergirls.to']);
+      }
+      if (mounted && _coordinatorHandle == handle) {
+        setState(() => _queueSnapshot = NativeEngine.instance.queueSnapshot(handle));
+      }
+    } catch (error) {
+      if (mounted) _showMessage('Post action failed: $error');
+    }
+  }
+
   Future<void> _moveJob(int jobId, String direction) async {
     final handle = _coordinatorHandle;
     if (handle == null) return;
@@ -850,6 +896,7 @@ class _HomePageState extends State<HomePage> {
                     onCopyUrl: _copyPostUrl,
                     onRetry: _retryJob,
                     onStop: _stopJob,
+                    onPostAction: _postQueueAction,
                   ),
                   ThreadsTab(threads: _threads, onRemove: _removeThread, onClear: _clearThreads),
                   TasksTab(snapshot: _queueSnapshot, onClear: _clearFinished, onStop: _stopJob, onMove: _moveJob, onRetry: _retryJob),
@@ -1036,6 +1083,7 @@ class PostsTab extends StatefulWidget {
     required this.selectedKeys, required this.onAddLinks,
     required this.onToggleSelection, required this.onRemoveSelected,
     required this.onClear, required this.onCopyUrl,
+    required this.onPostAction,
   });
   final TextEditingController search;
   final String summary;
@@ -1052,6 +1100,7 @@ class PostsTab extends StatefulWidget {
   final VoidCallback onRemoveSelected;
   final VoidCallback onClear;
   final ValueChanged<String> onCopyUrl;
+  final void Function(Map<String, dynamic>, String) onPostAction;
 
   @override
   State<PostsTab> createState() => _PostsTabState();
@@ -1184,11 +1233,24 @@ class _PostsTabState extends State<PostsTab> with AutomaticKeepAliveClientMixin 
       IconButton(tooltip: 'View images', onPressed: () => _details(post), icon: const Icon(Icons.image_outlined)),
       IconButton(tooltip: 'Copy post URL', onPressed: () => widget.onCopyUrl((post['url'] ?? '').toString()), icon: const Icon(Icons.link)),
     ]);
+    final menu = <PopupMenuEntry<String>>[
+      const PopupMenuItem(value: 'start', child: ListTile(leading: Icon(Icons.play_arrow), title: Text('Start downloads'), dense: true)),
+      const PopupMenuItem(value: 'stop', child: ListTile(leading: Icon(Icons.stop), title: Text('Stop downloads'), dense: true)),
+      const PopupMenuItem(value: 'resume', child: ListTile(leading: Icon(Icons.resume), title: Text('Resume incomplete downloads'), dense: true)),
+      const PopupMenuDivider(),
+      const PopupMenuItem(value: 'redownload', child: ListTile(leading: Icon(Icons.download), title: Text('Redownload post'), dense: true)),
+    ];
+    final contextMenu = PopupMenuButton<String>(
+      tooltip: 'Post actions',
+      onSelected: (action) => widget.onPostAction(post, action),
+      itemBuilder: (_) => menu,
+      child: const Padding(padding: EdgeInsets.all(8), child: Icon(Icons.more_vert)),
+    );
     if (!_grid) return ListTile(dense: true, leading: selection, title: title,
       subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis), _progress(post)]),
-      trailing: actions, onTap: () => _details(post));
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: [actions, contextMenu]), onTap: () => _details(post));
     return Card(child: Padding(padding: const EdgeInsets.all(8), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(children: [selection, Expanded(child: title)]),
+      Row(children: [selection, Expanded(child: title), contextMenu]),
       Expanded(child: Center(child: Icon(Icons.collections_outlined, size: 36, color: Theme.of(context).colorScheme.primary))),
       Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis), _progress(post),
       Align(alignment: Alignment.centerRight, child: actions),
