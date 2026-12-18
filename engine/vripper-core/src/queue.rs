@@ -699,6 +699,24 @@ fn make_snapshot(
     }
 }
 
+// Event notifications are deltas. Sending a full queue snapshot with every
+// progress event makes large imported databases expensive to serialize and
+// decode repeatedly in the UI. Full item lists are fetched only on demand.
+fn make_event_snapshot(
+    pending: &VecDeque<QueueJob>,
+    running: &HashMap<u64, RunningJob>,
+    items: &HashMap<u64, QueueItemSnapshot>,
+) -> QueueSnapshot {
+    QueueSnapshot {
+        running: running.len(),
+        pending: pending.len(),
+        remaining: pending.len() + running.len(),
+        completed: items.values().filter(|item| item.status == QueueStatus::Finished).count(),
+        errors: items.values().filter(|item| item.status == QueueStatus::Error).count(),
+        items: Vec::new(),
+    }
+}
+
 fn publish(
     events: &broadcast::Sender<QueueEvent>,
     kind: QueueEventKind,
@@ -710,7 +728,7 @@ fn publish(
     let _ = events.send(QueueEvent {
         kind,
         item,
-        snapshot: make_snapshot(pending, running, items),
+        snapshot: make_event_snapshot(pending, running, items),
     });
 }
 
