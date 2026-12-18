@@ -165,11 +165,32 @@ fn persistence_error(error: impl std::fmt::Display) -> QueueError {
 impl QueueJournal {
     fn recover(&mut self) {
         // No automatic overwrite after a crash. Preserve unfinished jobs for explicit retry.
+        // Also revalidate old FINISHED entries: a previous app version could have
+        // trusted Java's status flag without checking the actual destination file.
         for item in self.items.values_mut() {
             if matches!(item.status, QueueStatus::Pending | QueueStatus::Running) {
                 item.status = QueueStatus::Stopped;
                 item.queue_rank = None;
                 item.error = Some("Interrupted by application shutdown; retry explicitly".into());
+            } else if item.status == QueueStatus::Finished {
+                let valid_file = item.destination_path.as_deref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .is_some_and(|metadata| {
+                        let actual = metadata.len();
+                        actual > 0
+                            && if let Some(expected) = item.expected_bytes.filter(|value| *value > 0) {
+                                actual == expected
+                            } else if item.bytes_written > 0 {
+                                actual == item.bytes_written
+                            } else {
+                                true
+                            }
+                    });
+                if !valid_file {
+                    item.status = QueueStatus::Stopped;
+                    item.queue_rank = None;
+                    item.error = Some("Previously marked finished, but the destination file is missing or incomplete; retry explicitly".into());
+                }
             }
         }
         if let Some(max) = self.items.keys().chain(self.jobs.keys()).max() {
