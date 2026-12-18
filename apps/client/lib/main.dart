@@ -1236,7 +1236,7 @@ class _PostsTabState extends State<PostsTab> with AutomaticKeepAliveClientMixin 
     final menu = <PopupMenuEntry<String>>[
       const PopupMenuItem(value: 'start', child: ListTile(leading: Icon(Icons.play_arrow), title: Text('Start downloads'), dense: true)),
       const PopupMenuItem(value: 'stop', child: ListTile(leading: Icon(Icons.stop), title: Text('Stop downloads'), dense: true)),
-      const PopupMenuItem(value: 'resume', child: ListTile(leading: Icon(Icons.resume), title: Text('Resume incomplete downloads'), dense: true)),
+      const PopupMenuItem(value: 'resume', child: ListTile(leading: Icon(Icons.replay), title: Text('Resume incomplete downloads'), dense: true)),
       const PopupMenuDivider(),
       const PopupMenuItem(value: 'redownload', child: ListTile(leading: Icon(Icons.download), title: Text('Redownload post'), dense: true)),
     ];
