@@ -8,6 +8,7 @@ use crate::queue::{QueueError, QueueJob, QueueManager, QueueMove, QueueSettings,
 use crate::scan_links;
 use crate::transport::{HttpTransport, TransportError};
 use crate::viper_api::{ViperApi, ViperApiError};
+use crate::viper_auth::ViperCredentials;
 use crate::{post_folder_name, safe_calculate_download_directory, validate_download_component};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
