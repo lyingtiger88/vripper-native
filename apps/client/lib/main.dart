@@ -1093,15 +1093,15 @@ class _PostsTabState extends State<PostsTab> with AutomaticKeepAliveClientMixin 
 
   int _done(Map post) {
     // The Java POST.DONE counter can be stale or inconsistent with its IMAGE
-    // rows. Prefer per-image states (which are validated against disk on
-    // catalog load); never let a stale aggregate counter mark a post complete.
-    final images = _images(post);
-    if (images.isNotEmpty) {
-      return images.where((image) => image['status'] == 'FINISHED').length
+    // rows. For native jobs use the live queue states; for imported Java
+    // records use per-image states already validated against files on disk.
+    final jobs = _jobs(post);
+    if (jobs.isNotEmpty) {
+      return jobs.where((job) => job['status'] == 'FINISHED').length
           .clamp(0, _total(post)).toInt();
     }
-    final jobs = _jobs(post);
-    return jobs.where((job) => job['status'] == 'FINISHED').length
+    final images = _images(post);
+    return images.where((image) => image['status'] == 'FINISHED').length
         .clamp(0, _total(post)).toInt();
   }
 
