@@ -114,25 +114,55 @@ impl HttpTransport {
         context: &RequestContext,
     ) -> Result<HeadMetadata, TransportError> {
         match self.head(url, context).await {
-            Ok(metadata) if (200..400).contains(&metadata.status) && metadata.content_type.is_some() => Ok(metadata),
+            // A generic MIME header is not proof that this is an HTML page.
+            // Several hosts serve actual images as application/octet-stream.
+            Ok(metadata)
+                if (200..400).contains(&metadata.status)
+                    && metadata.content_type.as_deref()
+                        .is_some_and(|value| value.to_ascii_lowercase().starts_with("image/")) =>
+            {
+                Ok(metadata)
+            }
             head_result => {
                 let response = self.apply_context(
-                    self.client.get(url).header(reqwest::header::RANGE, "bytes=0-0"),
+                    self.client.get(url).header(reqwest::header::RANGE, "bytes=0-511"),
                     url,
                     context,
                 ).send().await.map_err(|error| TransportError::Request(error.to_string()))?;
-                let metadata = HeadMetadata {
-                    status: response.status().as_u16(),
-                    content_type: header_string(&response, CONTENT_TYPE),
-                    content_length: response.content_length(),
-                };
+                let status = response.status().as_u16();
+                let content_length = response.content_length();
                 if !response.status().is_success() {
                     return match head_result {
                         Err(error) => Err(error),
-                        Ok(_) => Err(TransportError::HttpStatus(metadata.status)),
+                        Ok(_) => Err(TransportError::HttpStatus(status)),
                     };
                 }
-                Ok(metadata)
+                let raw_type = header_string(&response, CONTENT_TYPE).unwrap_or_default();
+                let mut stream = response.bytes_stream();
+                let mut prefix = Vec::with_capacity(512);
+                while prefix.len() < 512 {
+                    match stream.next().await {
+                        Some(Ok(chunk)) => prefix.extend_from_slice(&chunk),
+                        Some(Err(error)) => return Err(TransportError::Request(error.to_string())),
+                        None => break,
+                    }
+                }
+                let detected = ImageMime::from_content_type(
+                    raw_type.split(';').next().unwrap_or_default().trim()
+                ).or_else(|| image_mime_from_bytes(&prefix));
+                let content_type = detected.map(|mime| match mime {
+                    ImageMime::Bmp => "image/bmp",
+                    ImageMime::Gif => "image/gif",
+                    ImageMime::Jpeg => "image/jpeg",
+                    ImageMime::Png => "image/png",
+                    ImageMime::Webp => "image/webp",
+                    ImageMime::Svg => "image/svg+xml",
+                }).map(str::to_owned).or_else(|| {
+                    if raw_type.to_ascii_lowercase().starts_with("image/") {
+                        Some(raw_type)
+                    } else { None }
+                });
+                Ok(HeadMetadata { status, content_type, content_length })
             }
         }
     }
