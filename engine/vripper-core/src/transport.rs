@@ -466,6 +466,34 @@ mod tests {
         assert_eq!(std::fs::read(result.path).unwrap(), png);
     }
 
+    #[tokio::test]
+    async fn probe_detects_direct_image_with_generic_mime_even_when_head_succeeds() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let png = b"\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\x0DIHDR";
+        Mock::given(method("HEAD"))
+            .and(path("/direct"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("content-type", "application/octet-stream"))
+            .mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/direct"))
+            .respond_with(ResponseTemplate::new(206)
+                .insert_header("content-type", "application/octet-stream")
+                .insert_header("content-range", "bytes 0-15/16")
+                .set_body_bytes(png.to_vec()))
+            .mount(&server).await;
+        let transport = HttpTransport::from_client(
+            Client::builder().no_proxy().build().unwrap()
+        );
+        let metadata = transport.probe_image(
+            &format!("{}/direct", server.uri()),
+            &RequestContext::default(),
+        ).await.unwrap();
+        assert_eq!(metadata.content_type.as_deref(), Some("image/png"));
+    }
+
     #[test]
     fn maps_only_reference_supported_image_mime_types() {
         assert_eq!(ImageMime::from_content_type("image/bmp"), Some(ImageMime::Bmp));
