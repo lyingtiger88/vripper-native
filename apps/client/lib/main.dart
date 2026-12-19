@@ -192,9 +192,24 @@ class _HomePageState extends State<HomePage> {
 
       // Keep an explicitly selected/imported Java database active. Otherwise
       // the portable catalog beside the executable is the primary catalog.
-      if (_databasePath != null && _databasePath!.isNotEmpty &&
-          !File(_databasePath!).existsSync()) {
-        _databasePath = null;
+      if (_databasePath != null && _databasePath!.isNotEmpty) {
+        final selectedDatabase = File(_databasePath!);
+        if (!await selectedDatabase.exists()) {
+          _databasePath = null;
+          await preferences.remove('vripper.database.path');
+        } else {
+          // Imported/selected catalog databases also travel with the portable
+          // application. Preserve the source and copy it only once.
+          final portableImported = File(
+            '${databaseDirectory.path}${Platform.pathSeparator}imported'
+            '${Platform.pathSeparator}active-catalog.db',
+          );
+          if (selectedDatabase.absolute.path != portableImported.absolute.path) {
+            await _copyIfMissing(selectedDatabase, portableImported);
+            _databasePath = portableImported.path;
+            await preferences.setString('vripper.database.path', _databasePath!);
+          }
+        }
       }
       _nativeCatalogPath = (_databasePath != null && _databasePath!.isNotEmpty)
           ? _databasePath
