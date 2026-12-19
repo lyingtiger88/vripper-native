@@ -211,6 +211,16 @@ class _HomePageState extends State<HomePage> {
           }
         }
       }
+      if (_databasePath == null || _databasePath!.isEmpty) {
+        final portableImported = File(
+          '${databaseDirectory.path}${Platform.pathSeparator}imported'
+          '${Platform.pathSeparator}active-catalog.db',
+        );
+        if (await portableImported.exists()) {
+          _databasePath = portableImported.path;
+          await preferences.setString('vripper.database.path', _databasePath!);
+        }
+      }
       _nativeCatalogPath = (_databasePath != null && _databasePath!.isNotEmpty)
           ? _databasePath
           : catalogPath;
