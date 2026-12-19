@@ -118,6 +118,33 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
+  Future<Directory> _portableDataDirectory() async {
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      final executableDirectory = File(Platform.resolvedExecutable).parent;
+      final data = Directory('${executableDirectory.path}${Platform.pathSeparator}data');
+      try {
+        await data.create(recursive: true);
+        final probe = File('${data.path}${Platform.pathSeparator}.write-test');
+        await probe.writeAsString('ok', flush: true);
+        await probe.delete();
+        return data;
+      } catch (error) {
+        throw StateError(
+          'Portable storage is not writable at ${data.path}. '
+          'Move the application to a writable folder and try again. Details: $error',
+        );
+      }
+    }
+    // Mobile platforms do not expose a writable executable directory.
+    return getApplicationSupportDirectory();
+  }
+
+  Future<void> _copyIfMissing(File source, File destination) async {
+    if (await destination.exists() || !await source.exists()) return;
+    await destination.parent.create(recursive: true);
+    await source.copy(destination.path);
+  }
+
   Future<void> _loadSettingsAndInitialize() async {
     try {
       final preferences = await SharedPreferences.getInstance();
@@ -144,15 +171,34 @@ class _HomePageState extends State<HomePage> {
         final decoded = jsonDecode(savedThreads);
         if (decoded is List) _threads = decoded.whereType<Map>().map((item) => Map<String, dynamic>.from(item)).toList();
       }
-      final support = await getApplicationSupportDirectory();
-      await support.create(recursive: true);
-      _queueDatabasePath = '${support.path}${Platform.pathSeparator}queue-history.db';
-      // Once a verified Java database has been imported, make that copy the
-      // primary native catalog so Posts/Threads management and queue
-      // persistence survive application restarts on the same SQLite file.
+      final storageRoot = await _portableDataDirectory();
+      final databaseDirectory = Directory('${storageRoot.path}${Platform.pathSeparator}database');
+      await databaseDirectory.create(recursive: true);
+      final queuePath = '${databaseDirectory.path}${Platform.pathSeparator}queue-history.db';
+      final catalogPath = '${databaseDirectory.path}${Platform.pathSeparator}native-catalog.db';
+
+      // One-time migration: preserve the old AppData databases when moving
+      // an existing installation to portable storage. Never overwrite data.
+      final oldSupport = await getApplicationSupportDirectory();
+      await _copyIfMissing(
+        File('${oldSupport.path}${Platform.pathSeparator}queue-history.db'),
+        File(queuePath),
+      );
+      await _copyIfMissing(
+        File('${oldSupport.path}${Platform.pathSeparator}native-catalog.db'),
+        File(catalogPath),
+      );
+      _queueDatabasePath = queuePath;
+
+      // Keep an explicitly selected/imported Java database active. Otherwise
+      // the portable catalog beside the executable is the primary catalog.
+      if (_databasePath != null && _databasePath!.isNotEmpty &&
+          !File(_databasePath!).existsSync()) {
+        _databasePath = null;
+      }
       _nativeCatalogPath = (_databasePath != null && _databasePath!.isNotEmpty)
           ? _databasePath
-          : '${support.path}${Platform.pathSeparator}native-catalog.db';
+          : catalogPath;
       final saved = await NativeEngine.instance.nativeCatalogInBackground(_nativeCatalogPath!);
       final catalog = saved['catalog'];
       if (catalog is Map) {
@@ -232,8 +278,13 @@ class _HomePageState extends State<HomePage> {
       if (!NativeEngine.instance.isLoaded) {
         throw StateError(NativeEngine.instance.loadError ?? 'Native engine is unavailable');
       }
-      final downloads = _downloadPath == null ? (await getDownloadsDirectory() ?? await getApplicationDocumentsDirectory()) : Directory(_downloadPath!);
-      final temporary = _temporaryPath == null ? await getTemporaryDirectory() : Directory(_temporaryPath!);
+      final portableRoot = await _portableDataDirectory();
+      final downloads = _downloadPath == null
+          ? Directory('${portableRoot.path}${Platform.pathSeparator}downloads')
+          : Directory(_downloadPath!);
+      final temporary = _temporaryPath == null
+          ? Directory('${portableRoot.path}${Platform.pathSeparator}temp')
+          : Directory(_temporaryPath!);
       await Directory(downloads.path).create(recursive: true);
       await Directory(temporary.path).create(recursive: true);
       final config = <String, dynamic>{
@@ -2083,8 +2134,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
     if (source == null || _legacyDatabaseReport?['compatible'] != true) return;
     setState(() => _databaseBusy = true);
     try {
-      final support = await getApplicationSupportDirectory();
-      final directory = Directory('${support.path}${Platform.pathSeparator}database');
+      final portableRoot = await _portableDataDirectory();
+      final directory = Directory('${portableRoot.path}${Platform.pathSeparator}database${Platform.pathSeparator}imported');
       await directory.create(recursive: true);
       final destination = '${directory.path}${Platform.pathSeparator}vripper-imported-${DateTime.now().millisecondsSinceEpoch}.db';
       final report = await NativeEngine.instance.importLegacyDatabaseInBackground(source, destination);
