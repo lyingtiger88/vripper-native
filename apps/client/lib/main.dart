@@ -946,10 +946,10 @@ class _HomePageState extends State<HomePage> {
                 indicatorColor: _accent,
                 indicatorWeight: 2,
                 tabs: [
-                  Tab(icon: Icon(Icons.download_outlined, size: 17), text: 'Posts'),
-                  Tab(icon: Icon(Icons.description_outlined, size: 17), text: 'Threads'),
-                  Tab(icon: Icon(Icons.bolt_outlined, size: 17), text: 'Tasks'),
-                  Tab(icon: Icon(Icons.storage_outlined, size: 17), text: 'Logs'),
+                  Tab(icon: Icon(Icons.photo_library_outlined, size: 17), text: 'Posts'),
+                  Tab(icon: Icon(Icons.forum_outlined, size: 17), text: 'Threads'),
+                  Tab(icon: Icon(Icons.task_alt_outlined, size: 17), text: 'Tasks'),
+                  Tab(icon: Icon(Icons.receipt_long_outlined, size: 17), text: 'Logs'),
                 ],
               ),
             ),
@@ -1251,6 +1251,60 @@ class _PostsTabState extends State<PostsTab> with AutomaticKeepAliveClientMixin 
     };
   }
 
+  Widget _statusBadge(Map post) {
+    final jobs = _jobs(post);
+    final manuallyCompleted = post['status'] == 'COMPLETED_MANUALLY';
+    final completed = manuallyCompleted ||
+        (post['status'] == 'FINISHED' || post['status'] == 'COMPLETED') ||
+        (_total(post) > 0 && _done(post) == _total(post));
+    final failed = jobs.any((job) => job['status'] == 'ERROR') ||
+        post['status'] == 'ERROR';
+    final active = jobs.any((job) =>
+        job['status'] == 'RUNNING' || job['status'] == 'PENDING');
+
+    final String label;
+    final IconData icon;
+    final Color color;
+    if (manuallyCompleted) {
+      label = 'Manual complete';
+      icon = Icons.fact_check_outlined;
+      color = Colors.teal;
+    } else if (completed) {
+      label = 'Completed';
+      icon = Icons.check_circle_outline;
+      color = Colors.green;
+    } else if (failed) {
+      label = 'Needs attention';
+      icon = Icons.error_outline;
+      color = Theme.of(context).colorScheme.error;
+    } else if (active) {
+      label = 'Downloading';
+      icon = Icons.downloading_outlined;
+      color = Theme.of(context).colorScheme.primary;
+    } else {
+      label = 'Queued';
+      icon = Icons.schedule_outlined;
+      color = Theme.of(context).colorScheme.onSurfaceVariant;
+    }
+
+    return Tooltip(
+      message: label,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+        decoration: BoxDecoration(
+          color: color.withOpacity(0.10),
+          border: Border.all(color: color.withOpacity(0.25)),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, size: 13, color: color),
+          const SizedBox(width: 4),
+          Text(label, style: TextStyle(fontSize: 10, color: color, fontWeight: FontWeight.w600)),
+        ]),
+      ),
+    );
+  }
+
   Widget _progress(Map post) => Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
     LinearProgressIndicator(value: _fraction(post)),
     Text('${_done(post)} / ${_total(post)} images • ${(_fraction(post) * 100).round()}%', style: const TextStyle(fontSize: 10)),
@@ -1322,11 +1376,11 @@ class _PostsTabState extends State<PostsTab> with AutomaticKeepAliveClientMixin 
       itemBuilder: (_) => menu,
       child: const Padding(padding: EdgeInsets.all(8), child: Icon(Icons.more_vert)),
     );
-    if (!_grid) return ListTile(dense: true, leading: selection, title: title,
+    if (!_grid) return ListTile(dense: true, leading: selection, title: Row(mainAxisSize: MainAxisSize.min, children: [Expanded(child: title), const SizedBox(width: 8), _statusBadge(post)]),
       subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis), _progress(post)]),
       trailing: Row(mainAxisSize: MainAxisSize.min, children: [actions, contextMenu]), onTap: () => _details(post));
     return Card(child: Padding(padding: const EdgeInsets.all(8), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(children: [selection, Expanded(child: title), contextMenu]),
+      Row(children: [selection, Expanded(child: title), _statusBadge(post), const SizedBox(width: 6), contextMenu]),
       Expanded(child: Center(child: Icon(Icons.collections_outlined, size: 36, color: Theme.of(context).colorScheme.primary))),
       Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis), _progress(post),
       Align(alignment: Alignment.centerRight, child: actions),
