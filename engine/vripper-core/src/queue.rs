@@ -165,11 +165,32 @@ fn persistence_error(error: impl std::fmt::Display) -> QueueError {
 impl QueueJournal {
     fn recover(&mut self) {
         // No automatic overwrite after a crash. Preserve unfinished jobs for explicit retry.
+        // Also revalidate old FINISHED entries: a previous app version could have
+        // trusted Java's status flag without checking the actual destination file.
         for item in self.items.values_mut() {
             if matches!(item.status, QueueStatus::Pending | QueueStatus::Running) {
                 item.status = QueueStatus::Stopped;
                 item.queue_rank = None;
                 item.error = Some("Interrupted by application shutdown; retry explicitly".into());
+            } else if item.status == QueueStatus::Finished {
+                let valid_file = item.destination_path.as_deref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .is_some_and(|metadata| {
+                        let actual = metadata.len();
+                        actual > 0
+                            && if let Some(expected) = item.expected_bytes.filter(|value| *value > 0) {
+                                actual == expected
+                            } else if item.bytes_written > 0 {
+                                actual == item.bytes_written
+                            } else {
+                                true
+                            }
+                    });
+                if !valid_file {
+                    item.status = QueueStatus::Stopped;
+                    item.queue_rank = None;
+                    item.error = Some("Previously marked finished, but the destination file is missing or incomplete; retry explicitly".into());
+                }
             }
         }
         if let Some(max) = self.items.keys().chain(self.jobs.keys()).max() {
@@ -392,7 +413,7 @@ async fn run_queue(
                                 id, host: job.host, status: entry.status, queue_rank: None,
                                 filename: entry.filename, destination_path: entry.destination_path,
                                 bytes_written: entry.bytes_written, expected_bytes: entry.expected_bytes,
-                                error: (entry.status == QueueStatus::Stopped).then(|| "Imported from Java; retry explicitly".to_owned()),
+                                error: (entry.status == QueueStatus::Stopped).then(|| "Imported from Java as incomplete or stopped; verify the destination file and retry explicitly".to_owned()),
                             });
                             jobs.insert(id, job);
                             inserted.push((id, entry.image_id));
@@ -699,6 +720,24 @@ fn make_snapshot(
     }
 }
 
+// Event notifications are deltas. Sending a full queue snapshot with every
+// progress event makes large imported databases expensive to serialize and
+// decode repeatedly in the UI. Full item lists are fetched only on demand.
+fn make_event_snapshot(
+    pending: &VecDeque<QueueJob>,
+    running: &HashMap<u64, RunningJob>,
+    items: &HashMap<u64, QueueItemSnapshot>,
+) -> QueueSnapshot {
+    QueueSnapshot {
+        running: running.len(),
+        pending: pending.len(),
+        remaining: pending.len() + running.len(),
+        completed: items.values().filter(|item| item.status == QueueStatus::Finished).count(),
+        errors: items.values().filter(|item| item.status == QueueStatus::Error).count(),
+        items: Vec::new(),
+    }
+}
+
 fn publish(
     events: &broadcast::Sender<QueueEvent>,
     kind: QueueEventKind,
@@ -710,7 +749,7 @@ fn publish(
     let _ = events.send(QueueEvent {
         kind,
         item,
-        snapshot: make_snapshot(pending, running, items),
+        snapshot: make_event_snapshot(pending, running, items),
     });
 }
 
@@ -718,6 +757,40 @@ fn publish(
 mod tests {
     use super::*;
     use crate::network::NetworkConfig;
+
+    #[test]
+    fn recover_revalidates_finished_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let valid_path = temp.path().join("complete.jpg");
+        std::fs::write(&valid_path, b"1234").unwrap();
+        let mut journal = QueueJournal::default();
+        journal.items.insert(1, QueueItemSnapshot {
+            id: 1,
+            host: HostId::DPicMe,
+            status: QueueStatus::Finished,
+            queue_rank: None,
+            filename: Some("complete.jpg".into()),
+            destination_path: Some(valid_path.to_string_lossy().into_owned()),
+            bytes_written: 4,
+            expected_bytes: Some(4),
+            error: None,
+        });
+        journal.items.insert(2, QueueItemSnapshot {
+            id: 2,
+            host: HostId::DPicMe,
+            status: QueueStatus::Finished,
+            queue_rank: None,
+            filename: Some("missing.jpg".into()),
+            destination_path: Some(temp.path().join("missing.jpg").to_string_lossy().into_owned()),
+            bytes_written: 4,
+            expected_bytes: Some(4),
+            error: None,
+        });
+        journal.recover();
+        assert_eq!(journal.items[&1].status, QueueStatus::Finished);
+        assert_eq!(journal.items[&2].status, QueueStatus::Stopped);
+        assert!(journal.items[&2].error.as_deref().unwrap().contains("missing or incomplete"));
+    }
 
     #[test]
     fn journal_restores_finished_and_interrupted_jobs() {

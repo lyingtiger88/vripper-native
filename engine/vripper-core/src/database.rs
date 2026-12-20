@@ -306,22 +306,71 @@ pub fn read_legacy_catalog(path: &Path) -> Result<serde_json::Value, DatabaseErr
             "legacy": true
         }))
     })?.collect::<Result<Vec<_>, _>>()?;
-    let mut statement = connection.prepare("SELECT ID, POST_ID_REF, HOST, \"INDEX\", URL, THUMB_URL, STATUS, SIZE, DOWNLOADED, FILENAME FROM IMAGE ORDER BY POST_ID_REF, \"INDEX\", ID")?;
-    let images = statement.query_map([], |row| {
-        Ok(serde_json::json!({
-            "legacy_id": row.get::<_, i64>(0)?,
-            "post_legacy_id": row.get::<_, i64>(1)?,
-            "host": row.get::<_, i64>(2)?,
-            "index": row.get::<_, i64>(3)?,
-            "url": row.get::<_, String>(4)?,
-            "thumbnail_url": row.get::<_, String>(5)?,
-            "status": row.get::<_, String>(6)?,
-            "size": row.get::<_, i64>(7)?,
-            "downloaded": row.get::<_, i64>(8)?,
-            "filename": row.get::<_, String>(9)?,
-            "legacy": true
-        }))
+    // A Java FINISHED flag is historical metadata, not proof that the file
+    // still exists or was fully written. Validate it against the real file.
+    let mut statement = connection.prepare(
+        r#"SELECT I.ID, I.POST_ID_REF, I.HOST, I."INDEX", I.URL, I.THUMB_URL,
+                  I.STATUS, I.SIZE, I.DOWNLOADED, I.FILENAME,
+                  P.OUTPUT_PATH, P.FOLDER_NAME
+           FROM IMAGE I JOIN POST P ON P.ID = I.POST_ID_REF
+           ORDER BY I.POST_ID_REF, I."INDEX", I.ID"#
+    )?;
+    let raw_images = statement.query_map([], |row| {
+        Ok((
+            serde_json::json!({
+                "legacy_id": row.get::<_, i64>(0)?,
+                "post_legacy_id": row.get::<_, i64>(1)?,
+                "host": row.get::<_, i64>(2)?,
+                "index": row.get::<_, i64>(3)?,
+                "url": row.get::<_, String>(4)?,
+                "thumbnail_url": row.get::<_, String>(5)?,
+                "status": row.get::<_, String>(6)?,
+                "size": row.get::<_, i64>(7)?,
+                "downloaded": row.get::<_, i64>(8)?,
+                "filename": row.get::<_, String>(9)?,
+                "legacy": true
+            }),
+            row.get::<_, Option<String>>(10)?,
+            row.get::<_, String>(11)?,
+        ))
     })?.collect::<Result<Vec<_>, _>>()?;
+    let images = raw_images.into_iter().map(|(mut image, output, folder)| {
+        if image["status"] == "FINISHED" {
+            let filename = image["filename"].as_str().unwrap_or_default();
+            let safe_filename = {
+                let path = Path::new(filename);
+                !filename.is_empty()
+                    && path.components().count() == 1
+                    && matches!(path.components().next(), Some(std::path::Component::Normal(_)))
+            };
+            let safe_folder = {
+                let path = Path::new(&folder);
+                path.components().count() == 1
+                    && matches!(path.components().next(), Some(std::path::Component::Normal(_)))
+            };
+            let expected = image["size"].as_i64().unwrap_or_default();
+            let downloaded = image["downloaded"].as_i64().unwrap_or_default();
+            let valid_file = output.as_deref().filter(|value| !value.trim().is_empty())
+                .map(Path::new).filter(|path| path.is_absolute())
+                .filter(|_| safe_folder && safe_filename)
+                .map(|base| base.join(&folder).join(filename))
+                .and_then(|path| std::fs::metadata(path).ok())
+                .is_some_and(|metadata| {
+                    let actual = metadata.len();
+                    actual > 0
+                        && if expected > 0 { actual == expected as u64 }
+                        else if downloaded > 0 { actual == downloaded as u64 }
+                        else { true }
+                });
+            if !valid_file {
+                image["status"] = serde_json::Value::String("STOPPED".into());
+                image["validation_error"] = serde_json::Value::String(
+                    "Legacy record said FINISHED, but the file is missing or its size does not match.".into()
+                );
+            }
+        }
+        image
+    }).collect::<Vec<_>>();
 
     Ok(serde_json::json!({"posts": posts, "threads": threads, "images": images}))
 }
@@ -487,6 +536,13 @@ pub struct LegacyQueueEntry {
     pub destination_path: Option<String>,
 }
 
+/// Legacy Java databases use negative byte counts (commonly -1) to mean
+/// "unknown". Native queue counters are unsigned, so normalize those sentinel
+/// values to zero instead of failing the entire engine startup.
+fn legacy_non_negative_bytes(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or_default()
+}
+
 /// Import only records from a verified backup; never execute a download on import.
 /// Do not guess a destination when Java has not assigned an output directory.
 pub fn read_legacy_queue(path: &Path) -> Result<Vec<LegacyQueueEntry>, DatabaseError> {
@@ -517,18 +573,37 @@ pub fn read_legacy_queue(path: &Path) -> Result<Vec<LegacyQueueEntry>, DatabaseE
         let source_url: String = row.get(3)?;
         let thumbnail_url: String = row.get(4)?;
         if !source_url.starts_with("https://") && !source_url.starts_with("http://") { continue; }
-        let status = match original_status.as_str() {
+        let mut status = match original_status.as_str() {
             "FINISHED" => QueueStatus::Finished,
             "ERROR" => QueueStatus::Error,
             "STOPPED" | "PENDING" | "DOWNLOADING" => QueueStatus::Stopped,
             _ => continue,
         };
-        let bytes_written: u64 = row.get(8)?;
-        let size: u64 = row.get(9)?;
+        let bytes_written_raw: i64 = row.get(8)?;
+        let size_raw: i64 = row.get(9)?;
+        let bytes_written = legacy_non_negative_bytes(bytes_written_raw);
+        let size = legacy_non_negative_bytes(size_raw);
         let valid_filename = !filename.is_empty() && Path::new(&filename).components().count() == 1
             && matches!(Path::new(&filename).components().next(), Some(std::path::Component::Normal(_)));
         let force_order = valid_filename && filename.starts_with(&format!("{:03}_", index.saturating_add(1)));
         let destination_path = valid_filename.then(|| directory.join(&filename).to_string_lossy().into_owned());
+
+        // Never import a stale Java FINISHED flag as complete unless the
+        // destination file exists and its actual size matches the recorded size.
+        if status == QueueStatus::Finished {
+            let valid_file = destination_path.as_deref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .is_some_and(|metadata| {
+                    let actual = metadata.len();
+                    actual > 0
+                        && if size > 0 { actual == size }
+                        else if bytes_written > 0 { actual == bytes_written }
+                        else { true }
+                });
+            if !valid_file {
+                status = QueueStatus::Stopped;
+            }
+        }
         entries.push(LegacyQueueEntry {
             image_id, post_id,
             job: QueueJob { id: 0, host, source_url, thumbnail_url, image_index_zero_based: index, force_order, destination_directory: directory },
@@ -576,7 +651,7 @@ mod tests {
              CREATE TABLE IMAGE (ID INTEGER PRIMARY KEY, POST_ID_REF INTEGER, HOST INTEGER, URL TEXT, THUMB_URL TEXT, \"INDEX\" INTEGER, STATUS TEXT, FILENAME TEXT, DOWNLOADED INTEGER, SIZE INTEGER);
              INSERT INTO POST VALUES (7,700,'{}','post-folder',0);
              INSERT INTO IMAGE VALUES
-               (11,7,1,'https://dpic.me/a.jpg','https://dpic.me/t.jpg',0,'FINISHED','already.jpg',4,4),
+               (11,7,1,'https://dpic.me/a.jpg','https://dpic.me/t.jpg',0,'FINISHED','already.jpg',7,7),
                (12,7,1,'https://dpic.me/b.jpg','https://dpic.me/t2.jpg',1,'DOWNLOADING','',2,10),
                (13,7,1,'https://dpic.me/c.jpg','https://dpic.me/t3.jpg',2,'PENDING','',0,0);",
             output.to_string_lossy().replace('\'', "''")
@@ -608,6 +683,14 @@ mod tests {
     }
 
     #[test]
+    fn negative_legacy_byte_counts_are_treated_as_unknown() {
+        assert_eq!(legacy_non_negative_bytes(-1), 0);
+        assert_eq!(legacy_non_negative_bytes(-42), 0);
+        assert_eq!(legacy_non_negative_bytes(0), 0);
+        assert_eq!(legacy_non_negative_bytes(123), 123);
+    }
+
+    #[test]
     fn catalog_projects_reference_columns_without_secrets() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("catalog.db");
@@ -624,7 +707,7 @@ mod tests {
         assert_eq!(catalog["posts"][0]["status"], "STOPPED");
         assert_eq!(catalog["threads"][0]["thread_id"], 300);
         assert_eq!(catalog["images"][0]["legacy_id"], 11);
-        assert_eq!(catalog["images"][0]["status"], "FINISHED");
+        assert_eq!(catalog["images"][0]["status"], "STOPPED");
         assert!(!catalog.to_string().contains("secret-fixture"));
     }
 

@@ -1,4 +1,5 @@
 // ignore_for_file: deprecated_member_use
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -117,6 +118,33 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
+  Future<Directory> _portableDataDirectory() async {
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      final executableDirectory = File(Platform.resolvedExecutable).parent;
+      final data = Directory('${executableDirectory.path}${Platform.pathSeparator}data');
+      try {
+        await data.create(recursive: true);
+        final probe = File('${data.path}${Platform.pathSeparator}.write-test');
+        await probe.writeAsString('ok', flush: true);
+        await probe.delete();
+        return data;
+      } catch (error) {
+        throw StateError(
+          'Portable storage is not writable at ${data.path}. '
+          'Move the application to a writable folder and try again. Details: $error',
+        );
+      }
+    }
+    // Mobile platforms do not expose a writable executable directory.
+    return getApplicationSupportDirectory();
+  }
+
+  Future<void> _copyIfMissing(File source, File destination) async {
+    if (await destination.exists() || !await source.exists()) return;
+    await destination.parent.create(recursive: true);
+    await source.copy(destination.path);
+  }
+
   Future<void> _loadSettingsAndInitialize() async {
     try {
       final preferences = await SharedPreferences.getInstance();
@@ -143,15 +171,59 @@ class _HomePageState extends State<HomePage> {
         final decoded = jsonDecode(savedThreads);
         if (decoded is List) _threads = decoded.whereType<Map>().map((item) => Map<String, dynamic>.from(item)).toList();
       }
-      final support = await getApplicationSupportDirectory();
-      await support.create(recursive: true);
-      _queueDatabasePath = '${support.path}${Platform.pathSeparator}queue-history.db';
-      // Once a verified Java database has been imported, make that copy the
-      // primary native catalog so Posts/Threads management and queue
-      // persistence survive application restarts on the same SQLite file.
+      final storageRoot = await _portableDataDirectory();
+      final databaseDirectory = Directory('${storageRoot.path}${Platform.pathSeparator}database');
+      await databaseDirectory.create(recursive: true);
+      final queuePath = '${databaseDirectory.path}${Platform.pathSeparator}queue-history.db';
+      final catalogPath = '${databaseDirectory.path}${Platform.pathSeparator}native-catalog.db';
+
+      // One-time migration: preserve the old AppData databases when moving
+      // an existing installation to portable storage. Never overwrite data.
+      final oldSupport = await getApplicationSupportDirectory();
+      await _copyIfMissing(
+        File('${oldSupport.path}${Platform.pathSeparator}queue-history.db'),
+        File(queuePath),
+      );
+      await _copyIfMissing(
+        File('${oldSupport.path}${Platform.pathSeparator}native-catalog.db'),
+        File(catalogPath),
+      );
+      _queueDatabasePath = queuePath;
+
+      // Keep an explicitly selected/imported Java database active. Otherwise
+      // the portable catalog beside the executable is the primary catalog.
+      if (_databasePath != null && _databasePath!.isNotEmpty) {
+        final selectedDatabase = File(_databasePath!);
+        if (!await selectedDatabase.exists()) {
+          _databasePath = null;
+          await preferences.remove('vripper.database.path');
+        } else {
+          // Imported/selected catalog databases also travel with the portable
+          // application. Preserve the source and copy it only once.
+          final portableImported = File(
+            '${databaseDirectory.path}${Platform.pathSeparator}imported'
+            '${Platform.pathSeparator}active-catalog.db',
+          );
+          if (selectedDatabase.absolute.path != portableImported.absolute.path) {
+            await _copyIfMissing(selectedDatabase, portableImported);
+            _databasePath = portableImported.path;
+            await preferences.setString('vripper.database.path', _databasePath!);
+          }
+        }
+      }
+      if (_databasePath == null || _databasePath!.isEmpty) {
+        final portableImported = File(
+          '${databaseDirectory.path}${Platform.pathSeparator}imported'
+          '${Platform.pathSeparator}active-catalog.db',
+        );
+        if (await portableImported.exists()) {
+          _databasePath = portableImported.path;
+          await preferences.setString('vripper.database.path', _databasePath!);
+        }
+      }
       _nativeCatalogPath = (_databasePath != null && _databasePath!.isNotEmpty)
           ? _databasePath
-          : '${support.path}${Platform.pathSeparator}native-catalog.db';
+          : catalogPath;
       final saved = await NativeEngine.instance.nativeCatalogInBackground(_nativeCatalogPath!);
       final catalog = saved['catalog'];
       if (catalog is Map) {
@@ -223,13 +295,21 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _initializeCoordinator() async {
+    if (mounted) {
+      setState(() => _coordinatorError = 'Initializing native download engine…');
+    }
     try {
       NativeEngine.instance.load();
       if (!NativeEngine.instance.isLoaded) {
         throw StateError(NativeEngine.instance.loadError ?? 'Native engine is unavailable');
       }
-      final downloads = _downloadPath == null ? (await getDownloadsDirectory() ?? await getApplicationDocumentsDirectory()) : Directory(_downloadPath!);
-      final temporary = _temporaryPath == null ? await getTemporaryDirectory() : Directory(_temporaryPath!);
+      final portableRoot = await _portableDataDirectory();
+      final downloads = _downloadPath == null
+          ? Directory('${portableRoot.path}${Platform.pathSeparator}downloads')
+          : Directory(_downloadPath!);
+      final temporary = _temporaryPath == null
+          ? Directory('${portableRoot.path}${Platform.pathSeparator}temp')
+          : Directory(_temporaryPath!);
       await Directory(downloads.path).create(recursive: true);
       await Directory(temporary.path).create(recursive: true);
       final config = <String, dynamic>{
@@ -257,7 +337,16 @@ class _HomePageState extends State<HomePage> {
         'force_order': _downloadOptions['force_order'] == true,
         'fetch_original_imx_filename': _downloadOptions['fetch_original_imx_filename'] == true,
       };
-      final handle = await NativeEngine.instance.createCoordinatorInBackground(config);
+      // Coordinator creation may perform a remote login when Viper credentials
+      // are configured. Never leave the UI in an indefinite "initializing" state.
+      final handle = await NativeEngine.instance
+          .createCoordinatorInBackground(config)
+          .timeout(
+            const Duration(seconds: 45),
+            onTimeout: () => throw TimeoutException(
+              'Native engine initialization exceeded 45 seconds. Check Viper login credentials and network/proxy settings.',
+            ),
+          );
       if (!mounted) {
         NativeEngine.instance.destroyCoordinator(handle);
         return;
@@ -299,15 +388,65 @@ class _HomePageState extends State<HomePage> {
       try {
         final event = await NativeEngine.instance.pollEventInBackground(handle, 900);
         if (!mounted || _coordinatorHandle != handle) break;
-        final snapshot = event['snapshot'] ?? NativeEngine.instance.queueSnapshot(handle);
-        if (snapshot is Map && mounted && _coordinatorHandle == handle) {
-          setState(() => _queueSnapshot = Map<String, dynamic>.from(snapshot));
-          await _recordQueueChanges();
+        // A timeout means no queue state changed. Do not fetch and decode the
+        // entire (potentially thousands-item) queue on every idle poll.
+        if (event['timeout'] == true) continue;
+        final eventSnapshot = event['snapshot'];
+        if (eventSnapshot is Map && mounted && _coordinatorHandle == handle) {
+          // The event stream carries the latest changed item plus counters.
+          // Preserve the cached item list rather than rebuilding it from a
+          // complete snapshot on every progress notification.
+          final currentItems = (_queueSnapshot['items'] as List? ?? [])
+              .whereType<Map>()
+              .map((item) => Map<String, dynamic>.from(item))
+              .toList();
+          final changedItem = event['item'];
+          if (changedItem is Map && changedItem['id'] is int) {
+            final changed = Map<String, dynamic>.from(changedItem);
+            final index = currentItems.indexWhere((item) => item['id'] == changed['id']);
+            if (index >= 0) {
+              currentItems[index] = changed;
+            } else {
+              currentItems.add(changed);
+            }
+          } else {
+            // Bulk import/clear events do not identify one item; refresh once.
+            final refreshed = NativeEngine.instance.queueSnapshot(handle);
+            currentItems
+              ..clear()
+              ..addAll((refreshed['items'] as List? ?? [])
+                  .whereType<Map>()
+                  .map((item) => Map<String, dynamic>.from(item)));
+          }
+          setState(() => _queueSnapshot = {
+            ...Map<String, dynamic>.from(eventSnapshot),
+            'items': currentItems,
+          });
+          // Byte-progress events do not change per-image completion state.
+          // Avoid scanning all imported posts (often several thousand) for them.
+          if (event['kind'] != 'PROGRESS') {
+            await _recordQueueChanges();
+          }
         }
       } catch (error) {
-        if (mounted && _coordinatorHandle == handle) {
-          setState(() => _coordinatorError = error.toString());
+        if (!mounted || _coordinatorHandle != handle) break;
+        if (error.toString().contains('event receiver lagged')) {
+          // A burst of progress events can overflow the bounded event channel.
+          // Recover once from the authoritative snapshot instead of stopping
+          // the polling loop permanently.
+          try {
+            final refreshed = NativeEngine.instance.queueSnapshot(handle);
+            if (mounted && _coordinatorHandle == handle) {
+              setState(() => _queueSnapshot = refreshed);
+              await _recordQueueChanges();
+            }
+            continue;
+          } catch (refreshError) {
+            if (mounted) setState(() => _coordinatorError = refreshError.toString());
+            break;
+          }
         }
+        setState(() => _coordinatorError = error.toString());
         break;
       }
     }
@@ -429,6 +568,52 @@ class _HomePageState extends State<HomePage> {
       if (mounted) setState(() => _queueSnapshot = NativeEngine.instance.queueSnapshot(handle));
     } catch (error) {
       _showMessage('Could not stop task $jobId: $error');
+    }
+  }
+
+  Future<void> _postQueueAction(Map<String, dynamic> post, String action) async {
+    final handle = _coordinatorHandle;
+    if (handle == null) return;
+    final ids = (post['queue_job_ids'] as List? ?? []).whereType<num>().map((v) => v.toInt()).toSet();
+    final items = (NativeEngine.instance.queueSnapshot(handle)['items'] as List? ?? []).whereType<Map>().where((item) => ids.contains(item['id'])).toList();
+    try {
+      if (action == 'stop') {
+        for (final item in items.where((item) => item['status'] == 'RUNNING' || item['status'] == 'PENDING')) {
+          NativeEngine.instance.stopJob(handle, (item['id'] as num).toInt());
+        }
+      } else if (action == 'resume') {
+        // Resume/retry only unfinished jobs. The current native retry API
+        // restarts a stopped/error item from byte zero; true HTTP Range resume
+        // is not yet implemented and must not be misrepresented.
+        for (final item in items.where((item) => item['status'] == 'STOPPED' || item['status'] == 'ERROR')) {
+          NativeEngine.instance.retryJob(handle, (item['id'] as num).toInt());
+        }
+      } else if (action == 'start') {
+        for (final item in items.where((item) => item['status'] == 'STOPPED' || item['status'] == 'ERROR')) {
+          NativeEngine.instance.retryJob(handle, (item['id'] as num).toInt());
+        }
+      } else if (action == 'redownload') {
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Redownload post?'),
+            content: const Text('The post link will be scanned again. Existing queue entries may be recognized as duplicates; completed files are not forcibly overwritten by this action.'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+              FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Redownload')),
+            ],
+          ),
+        );
+        if (!mounted || confirmed != true || _coordinatorHandle != handle) return;
+        final url = (post['url'] ?? '').toString().trim();
+        if (url.isEmpty) throw StateError('Post URL is unavailable');
+        await NativeEngine.instance.scanAndQueueInBackground(handle, url, const ['https://vipergirls.to', 'https://www.vipergirls.to']);
+      }
+      if (mounted && _coordinatorHandle == handle) {
+        setState(() => _queueSnapshot = NativeEngine.instance.queueSnapshot(handle));
+      }
+    } catch (error) {
+      if (mounted) _showMessage('Post action failed: $error');
     }
   }
 
@@ -787,6 +972,7 @@ class _HomePageState extends State<HomePage> {
                     onCopyUrl: _copyPostUrl,
                     onRetry: _retryJob,
                     onStop: _stopJob,
+                    onPostAction: _postQueueAction,
                   ),
                   ThreadsTab(threads: _threads, onRemove: _removeThread, onClear: _clearThreads),
                   TasksTab(snapshot: _queueSnapshot, onClear: _clearFinished, onStop: _stopJob, onMove: _moveJob, onRetry: _retryJob),
@@ -973,6 +1159,7 @@ class PostsTab extends StatefulWidget {
     required this.selectedKeys, required this.onAddLinks,
     required this.onToggleSelection, required this.onRemoveSelected,
     required this.onClear, required this.onCopyUrl,
+    required this.onPostAction,
   });
   final TextEditingController search;
   final String summary;
@@ -989,6 +1176,7 @@ class PostsTab extends StatefulWidget {
   final VoidCallback onRemoveSelected;
   final VoidCallback onClear;
   final ValueChanged<String> onCopyUrl;
+  final void Function(Map<String, dynamic>, String) onPostAction;
 
   @override
   State<PostsTab> createState() => _PostsTabState();
@@ -1024,14 +1212,22 @@ class _PostsTabState extends State<PostsTab> with AutomaticKeepAliveClientMixin 
   int _total(Map post) {
     final declared = (post['image_count'] as num?)?.toInt() ?? 0;
     final jobs = _jobs(post).length;
-    return declared > jobs ? declared : jobs;
+    final images = _images(post).length;
+    return [declared, jobs, images].reduce((a, b) => a > b ? a : b);
   }
 
   int _done(Map post) {
+    // The Java POST.DONE counter can be stale or inconsistent with its IMAGE
+    // rows. For native jobs use the live queue states; for imported Java
+    // records use per-image states already validated against files on disk.
     final jobs = _jobs(post);
-    final completed = jobs.where((j) => j['status'] == 'FINISHED').length;
-    final stored = (post['done'] as num?)?.toInt() ?? 0;
-    return (completed > stored ? completed : stored).clamp(0, _total(post)).toInt();
+    if (jobs.isNotEmpty) {
+      return jobs.where((job) => job['status'] == 'FINISHED').length
+          .clamp(0, _total(post)).toInt();
+    }
+    final images = _images(post);
+    return images.where((image) => image['status'] == 'FINISHED').length
+        .clamp(0, _total(post)).toInt();
   }
 
   double _fraction(Map post) {
@@ -1113,11 +1309,24 @@ class _PostsTabState extends State<PostsTab> with AutomaticKeepAliveClientMixin 
       IconButton(tooltip: 'View images', onPressed: () => _details(post), icon: const Icon(Icons.image_outlined)),
       IconButton(tooltip: 'Copy post URL', onPressed: () => widget.onCopyUrl((post['url'] ?? '').toString()), icon: const Icon(Icons.link)),
     ]);
+    final menu = <PopupMenuEntry<String>>[
+      const PopupMenuItem(value: 'start', child: ListTile(leading: Icon(Icons.play_arrow), title: Text('Start downloads'), dense: true)),
+      const PopupMenuItem(value: 'stop', child: ListTile(leading: Icon(Icons.stop), title: Text('Stop downloads'), dense: true)),
+      const PopupMenuItem(value: 'resume', child: ListTile(leading: Icon(Icons.replay), title: Text('Resume incomplete downloads'), dense: true)),
+      const PopupMenuDivider(),
+      const PopupMenuItem(value: 'redownload', child: ListTile(leading: Icon(Icons.download), title: Text('Redownload post'), dense: true)),
+    ];
+    final contextMenu = PopupMenuButton<String>(
+      tooltip: 'Post actions',
+      onSelected: (action) => widget.onPostAction(post, action),
+      itemBuilder: (_) => menu,
+      child: const Padding(padding: EdgeInsets.all(8), child: Icon(Icons.more_vert)),
+    );
     if (!_grid) return ListTile(dense: true, leading: selection, title: title,
       subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis), _progress(post)]),
-      trailing: actions, onTap: () => _details(post));
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: [actions, contextMenu]), onTap: () => _details(post));
     return Card(child: Padding(padding: const EdgeInsets.all(8), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Row(children: [selection, Expanded(child: title)]),
+      Row(children: [selection, Expanded(child: title), contextMenu]),
       Expanded(child: Center(child: Icon(Icons.collections_outlined, size: 36, color: Theme.of(context).colorScheme.primary))),
       Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis), _progress(post),
       Align(alignment: Alignment.centerRight, child: actions),
@@ -1575,6 +1784,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
   String? _legacyDatabasePath;
   String? _activeDatabasePath;
   Map<String, dynamic>? _legacyDatabaseReport;
+  List<String> _legacyOutputPaths = <String>[];
   bool _databaseBusy = false;
 
   @override
@@ -1949,16 +2159,29 @@ class _SettingsDialogState extends State<SettingsDialog> {
     if (source == null || _legacyDatabaseReport?['compatible'] != true) return;
     setState(() => _databaseBusy = true);
     try {
-      final support = await getApplicationSupportDirectory();
-      final directory = Directory('${support.path}${Platform.pathSeparator}database');
+      final portableRoot = await _portableDataDirectory();
+      final directory = Directory('${portableRoot.path}${Platform.pathSeparator}database${Platform.pathSeparator}imported');
       await directory.create(recursive: true);
       final destination = '${directory.path}${Platform.pathSeparator}vripper-imported-${DateTime.now().millisecondsSinceEpoch}.db';
       final report = await NativeEngine.instance.importLegacyDatabaseInBackground(source, destination);
       if (!mounted) return;
-      setState(() => _activeDatabasePath = report['destination'] as String? ?? destination);
+      final importedPath = report['destination'] as String? ?? destination;
+      final catalog = await NativeEngine.instance.readLegacyCatalogInBackground(importedPath);
+      final outputPaths = (catalog['posts'] as List? ?? const [])
+          .whereType<Map>()
+          .map((post) => post['output_path']?.toString().trim() ?? '')
+          .where((path) => path.isNotEmpty && Directory(path).isAbsolute)
+          .toSet()
+          .toList()
+        ..sort();
+      setState(() {
+        _activeDatabasePath = importedPath;
+        _legacyOutputPaths = outputPaths;
+      });
       _showDatabaseMessage(
         'Import verified. ${report['imported']?['total_rows'] ?? 0} rows copied. '
-        'The Java source file was preserved. Save settings to retain this database path.',
+        '${outputPaths.length} distinct download path(s) found in POST.OUTPUT_PATH. '
+        'Choose one below to use it as the download folder.',
       );
     } catch (error) {
       _showDatabaseMessage('Database import failed: $error');
@@ -2030,6 +2253,33 @@ class _SettingsDialogState extends State<SettingsDialog> {
       const Text('Selected database copy', style: TextStyle(fontWeight: FontWeight.w600)),
       const SizedBox(height: 6),
       SelectableText(_activeDatabasePath ?? 'No legacy database imported', style: const TextStyle(fontSize: 11)),
+      if (_legacyOutputPaths.isNotEmpty) ...[
+        const SizedBox(height: 12),
+        const Text('Download locations found in imported database (POST.OUTPUT_PATH)',
+            style: TextStyle(fontWeight: FontWeight.w600)),
+        const SizedBox(height: 6),
+        ..._legacyOutputPaths.map((path) => Card(
+          child: ListTile(
+            dense: true,
+            leading: const Icon(Icons.folder_outlined),
+            title: SelectableText(path, style: const TextStyle(fontSize: 11)),
+            trailing: IconButton(
+              tooltip: 'Use as download folder',
+              icon: const Icon(Icons.drive_file_move_outline),
+              onPressed: () => setState(() {
+                _downloadDirectory.text = path;
+                _selected = 1;
+              }),
+            ),
+          ),
+        )),
+        const Text('Selecting a path only changes the download destination. Existing files are not moved or modified.',
+            style: TextStyle(fontSize: 11, color: _muted)),
+      ] else if (_activeDatabasePath != null) ...[
+        const SizedBox(height: 8),
+        const Text('No non-empty download paths were found in POST.OUTPUT_PATH for this database.',
+            style: TextStyle(fontSize: 11, color: _muted)),
+      ],
       if (_databaseBusy) ...[
         const SizedBox(height: 12),
         const LinearProgressIndicator(),

@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - migration/**
+      - workstream/**
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -39,6 +40,28 @@ jobs:
         run: |
           $release = "apps/client/build/windows/x64/runner/Release"
           Copy-Item "target/x86_64-pc-windows-msvc/release/vripper_core.dll" "$release/vripper_core.dll"
+      - name: Validate Windows release bundle
+        shell: pwsh
+        run: |
+          $release = "apps/client/build/windows/x64/runner/Release"
+          $required = @(
+            "vripper_native.exe",
+            "vripper_core.dll",
+            "flutter_secure_storage_windows_plugin.dll"
+          )
+          foreach ($file in $required) {
+            $matches = Get-ChildItem -Path $release -Filter $file -File -Recurse
+            if (-not $matches) {
+              throw "Required runtime file is missing from Release bundle: $file"
+            }
+          }
+          if (-not (Test-Path "$release/data/flutter_assets")) {
+            throw "Flutter assets directory is missing from Release bundle."
+          }
+          Get-ChildItem -Path $release -File -Recurse |
+            ForEach-Object { $_.FullName.Substring((Resolve-Path $release).Path.Length + 1) } |
+            Sort-Object |
+            Set-Content "$release/BUILD_MANIFEST.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: vripper-native-windows-x64
@@ -143,6 +166,11 @@ jobs:
         run: cargo build --release -p vripper-core --target x86_64-unknown-linux-gnu
       - name: Build desktop application
         working-directory: apps/client
+        env:
+          # flutter_secure_storage_linux vendors nlohmann/json headers that
+          # trigger a deprecated literal-operator warning under current Clang.
+          # Keep the warning visible but do not promote this third-party warning to an error.
+          CXXFLAGS: -Wno-error=deprecated-literal-operator
         run: flutter build linux --release
       - name: Bundle native engine
         run: cp target/x86_64-unknown-linux-gnu/release/libvripper_core.so apps/client/build/linux/x64/release/bundle/lib/

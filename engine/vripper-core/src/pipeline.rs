@@ -219,7 +219,10 @@ impl HostPipeline {
                 .await;
         }
 
-        let head = self.transport.head(source_url, &default_context).await?;
+        // HEAD is frequently disabled by image hosts/CDNs. Probe with a
+        // ranged GET fallback so valid image links are not rejected before
+        // the actual download starts.
+        let head = self.transport.probe_image(source_url, &default_context).await?;
         if head
             .content_type
             .as_deref()
@@ -392,6 +395,45 @@ mod tests {
 
         assert_eq!(result.filename, "direct.JPG");
         assert_eq!(result.bytes_written, 4);
+        assert!(result.complete);
+        assert_eq!(tokio::fs::read(result.path).await.unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn downloads_direct_image_when_head_and_get_use_generic_mime() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let bytes = b"\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\x0DIHDR".to_vec();
+        Mock::given(method("HEAD"))
+            .and(path("/direct"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("content-type", "application/octet-stream"))
+            .mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/direct"))
+            .respond_with(ResponseTemplate::new(206)
+                .insert_header("content-type", "application/octet-stream")
+                .insert_header("content-range", "bytes 0-15/16")
+                .set_body_bytes(bytes.clone()))
+            .mount(&server).await;
+
+        let temp = tempfile::tempdir().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let pipeline = HostPipeline::from_transport(
+            crate::transport::HttpTransport::from_client(client),
+            temp.path().join("temp"),
+            false,
+        );
+        let source_url = format!("{}/direct", server.uri());
+        let result = pipeline.download_image(
+            HostId::DPicMe, &source_url, "", 0, false,
+            &temp.path().join("downloads"), |_, _| {},
+        ).await.unwrap();
+
+        assert_eq!(result.filename, "direct.PNG");
+        assert_eq!(result.bytes_written, bytes.len() as u64);
         assert!(result.complete);
         assert_eq!(tokio::fs::read(result.path).await.unwrap(), bytes);
     }

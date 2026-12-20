@@ -106,6 +106,67 @@ impl HttpTransport {
         })
     }
 
+    /// Probe an image URL without assuming servers implement HEAD correctly.
+    /// Many image hosts reject HEAD while serving the same resource through GET.
+    pub async fn probe_image(
+        &self,
+        url: &str,
+        context: &RequestContext,
+    ) -> Result<HeadMetadata, TransportError> {
+        match self.head(url, context).await {
+            // A generic MIME header is not proof that this is an HTML page.
+            // Several hosts serve actual images as application/octet-stream.
+            Ok(metadata)
+                if (200..400).contains(&metadata.status)
+                    && metadata.content_type.as_deref()
+                        .is_some_and(|value| value.to_ascii_lowercase().starts_with("image/")) =>
+            {
+                Ok(metadata)
+            }
+            head_result => {
+                let response = self.apply_context(
+                    self.client.get(url).header(reqwest::header::RANGE, "bytes=0-511"),
+                    url,
+                    context,
+                ).send().await.map_err(|error| TransportError::Request(error.to_string()))?;
+                let status = response.status().as_u16();
+                let content_length = response.content_length();
+                if !response.status().is_success() {
+                    return match head_result {
+                        Err(error) => Err(error),
+                        Ok(_) => Err(TransportError::HttpStatus(status)),
+                    };
+                }
+                let raw_type = header_string(&response, CONTENT_TYPE).unwrap_or_default();
+                let mut stream = response.bytes_stream();
+                let mut prefix = Vec::with_capacity(512);
+                while prefix.len() < 512 {
+                    match stream.next().await {
+                        Some(Ok(chunk)) => prefix.extend_from_slice(&chunk),
+                        Some(Err(error)) => return Err(TransportError::Request(error.to_string())),
+                        None => break,
+                    }
+                }
+                let detected = ImageMime::from_content_type(
+                    raw_type.split(';').next().unwrap_or_default().trim()
+                ).or_else(|| image_mime_from_bytes(&prefix));
+                let content_type = detected.map(|mime| match mime {
+                    ImageMime::Bmp => "image/bmp",
+                    ImageMime::Gif => "image/gif",
+                    ImageMime::Jpeg => "image/jpeg",
+                    ImageMime::Png => "image/png",
+                    ImageMime::Webp => "image/webp",
+                    ImageMime::Svg => "image/svg+xml",
+                }).map(str::to_owned).or_else(|| {
+                    if raw_type.to_ascii_lowercase().starts_with("image/") {
+                        Some(raw_type)
+                    } else { None }
+                });
+                Ok(HeadMetadata { status, content_type, content_length })
+            }
+        }
+    }
+
     pub async fn get_text(
         &self,
         url: &str,
@@ -202,9 +263,22 @@ impl HttpTransport {
         let response = checked_response(response)?;
         let raw_mime = header_string(&response, CONTENT_TYPE).unwrap_or_default();
         let mime_name = raw_mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-        let mime = ImageMime::from_content_type(&mime_name)
-            .ok_or_else(|| TransportError::UnsupportedMime(raw_mime.clone()))?;
         let expected_bytes = response.content_length();
+        let mut stream = response.bytes_stream();
+
+        // Some image hosts use application/octet-stream or omit Content-Type.
+        // Buffer a small prefix and identify the actual image signature.
+        let mut prefix = Vec::with_capacity(512);
+        while prefix.len() < 512 {
+            match stream.next().await {
+                Some(Ok(chunk)) => prefix.extend_from_slice(&chunk),
+                Some(Err(error)) => return Err(TransportError::Request(error.to_string())),
+                None => break,
+            }
+        }
+        let mime = ImageMime::from_content_type(&mime_name)
+            .or_else(|| image_mime_from_bytes(&prefix))
+            .ok_or_else(|| TransportError::UnsupportedMime(raw_mime.clone()))?;
         on_progress(0, expected_bytes);
         let mut last_reported_bytes = 0_u64;
 
@@ -218,8 +292,13 @@ impl HttpTransport {
                 .reopen()
                 .map_err(|error| TransportError::File(error.to_string()))?,
         );
-        let mut stream = response.bytes_stream();
         let mut bytes_written = 0_u64;
+        if !prefix.is_empty() {
+            file.write_all(&prefix)
+                .await
+                .map_err(|error| TransportError::File(error.to_string()))?;
+            bytes_written = prefix.len() as u64;
+        }
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| TransportError::Request(error.to_string()))?;
@@ -266,6 +345,20 @@ impl HttpTransport {
         }
         builder
     }
+}
+
+fn image_mime_from_bytes(bytes: &[u8]) -> Option<ImageMime> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) { return Some(ImageMime::Jpeg); }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Some(ImageMime::Png); }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return Some(ImageMime::Gif); }
+    if bytes.starts_with(b"BM") { return Some(ImageMime::Bmp); }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" { return Some(ImageMime::Webp); }
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg")) {
+        return Some(ImageMime::Svg);
+    }
+    None
 }
 
 fn checked_response(response: Response) -> Result<Response, TransportError> {
@@ -353,6 +446,53 @@ impl ImageMime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn downloads_octet_stream_png_by_sniffing_file_signature() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0DIHDR";
+        Mock::given(method("GET")).and(path("/image"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("content-type", "application/octet-stream")
+                .set_body_bytes(png.to_vec()))
+            .mount(&server).await;
+        let temp = tempfile::tempdir().unwrap();
+        let transport = HttpTransport::from_client(Client::builder().no_proxy().build().unwrap());
+        let result = transport.download_to_temp(&format!("{}/image", server.uri()),
+            &RequestContext::default(), temp.path(), |_, _| {}).await.unwrap();
+        assert_eq!(result.mime, ImageMime::Png);
+        assert_eq!(std::fs::read(result.path).unwrap(), png);
+    }
+
+    #[tokio::test]
+    async fn probe_detects_direct_image_with_generic_mime_even_when_head_succeeds() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let png = b"\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\x0DIHDR";
+        Mock::given(method("HEAD"))
+            .and(path("/direct"))
+            .respond_with(ResponseTemplate::new(200)
+                .insert_header("content-type", "application/octet-stream"))
+            .mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/direct"))
+            .respond_with(ResponseTemplate::new(206)
+                .insert_header("content-type", "application/octet-stream")
+                .insert_header("content-range", "bytes 0-15/16")
+                .set_body_bytes(png.to_vec()))
+            .mount(&server).await;
+        let transport = HttpTransport::from_client(
+            Client::builder().no_proxy().build().unwrap()
+        );
+        let metadata = transport.probe_image(
+            &format!("{}/direct", server.uri()),
+            &RequestContext::default(),
+        ).await.unwrap();
+        assert_eq!(metadata.content_type.as_deref(), Some("image/png"));
+    }
 
     #[test]
     fn maps_only_reference_supported_image_mime_types() {
